@@ -63,6 +63,69 @@ pub async fn racing_read_exact(
     }
 }
 
+#[derive(Debug)]
+pub struct PersistentReadExact {
+    buf: Vec<u8>,
+    filled: usize,
+}
+
+impl PersistentReadExact {
+    pub fn new(target_len: usize) -> Self {
+        Self {
+            buf: vec![0u8; target_len],
+            filled: 0,
+        }
+    }
+
+    pub fn filled(&self) -> usize {
+        self.filled
+    }
+
+    pub fn target_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.filled == self.buf.len()
+    }
+
+    pub fn buffer(&self) -> &[u8] {
+        &self.buf
+    }
+
+    pub fn into_buffer(self) -> Vec<u8> {
+        self.buf
+    }
+
+    pub async fn progress(&mut self, stream: &mut TcpStream) -> std::io::Result<()> {
+        while self.filled < self.buf.len() {
+            let n = stream.read(&mut self.buf[self.filled..]).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "stream closed before buffer was filled",
+                ));
+            }
+            self.filled += n;
+        }
+        Ok(())
+    }
+}
+
+pub async fn racing_buffered_read_exact(
+    stream: &mut TcpStream,
+    reader: &mut PersistentReadExact,
+    budget: Duration,
+) -> ReadOutcome {
+    tokio::select! {
+        result = reader.progress(stream) => match result {
+            Ok(_) => ReadOutcome::Completed,
+            Err(_) => ReadOutcome::Failed,
+        },
+        _ = sleep(budget) => ReadOutcome::TimedOut,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancellationSafety {
     Safe,
@@ -254,6 +317,107 @@ mod tests {
         assert_eq!(outcome, ReadOutcome::Completed);
         assert_eq!(&buf[..8], &[0xAA; 8]);
         assert_eq!(&buf[8..], &[0xBB; 8]);
+    }
+
+    #[test]
+    fn fresh_persistent_reader_reports_zero_progress() {
+        let reader = PersistentReadExact::new(32);
+        assert_eq!(reader.filled(), 0);
+        assert_eq!(reader.target_len(), 32);
+        assert!(!reader.is_complete());
+        assert_eq!(reader.buffer().len(), 32);
+    }
+
+    #[tokio::test]
+    async fn buffered_read_preserves_progress_across_cancellation() {
+        let addr = spawn_chunked_writer(
+            vec![vec![0xAA; 8], vec![0xBB; 8]],
+            Duration::from_millis(300),
+        )
+        .await
+        .expect("listener bind failed");
+
+        let mut stream = TcpStream::connect(addr)
+            .await
+            .expect("client connect failed");
+
+        let mut reader = PersistentReadExact::new(16);
+
+        let outcome = racing_buffered_read_exact(
+            &mut stream,
+            &mut reader,
+            Duration::from_millis(120),
+        )
+        .await;
+        assert_eq!(outcome, ReadOutcome::TimedOut);
+        assert_eq!(
+            reader.filled(),
+            8,
+            "chunk 1 should be retained inside the persistent buffer",
+        );
+        assert_eq!(&reader.buffer()[..8], &[0xAA; 8]);
+        assert!(!reader.is_complete());
+
+        let outcome = racing_buffered_read_exact(
+            &mut stream,
+            &mut reader,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(outcome, ReadOutcome::Completed);
+        assert!(reader.is_complete());
+        let expected: Vec<u8> = [vec![0xAA; 8], vec![0xBB; 8]].concat();
+        assert_eq!(reader.buffer(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn buffered_read_completes_in_one_pass_when_budget_is_generous() {
+        let addr = spawn_chunked_writer(
+            vec![vec![0xAA; 8], vec![0xBB; 8]],
+            Duration::from_millis(20),
+        )
+        .await
+        .expect("listener bind failed");
+
+        let mut stream = TcpStream::connect(addr)
+            .await
+            .expect("client connect failed");
+
+        let mut reader = PersistentReadExact::new(16);
+        let outcome = racing_buffered_read_exact(
+            &mut stream,
+            &mut reader,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(outcome, ReadOutcome::Completed);
+        let expected: Vec<u8> = [vec![0xAA; 8], vec![0xBB; 8]].concat();
+        assert_eq!(reader.buffer(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn buffered_read_reports_eof_when_writer_closes_short() {
+        let addr = spawn_chunked_writer(
+            vec![vec![0xAA; 4]],
+            Duration::from_millis(10),
+        )
+        .await
+        .expect("listener bind failed");
+
+        let mut stream = TcpStream::connect(addr)
+            .await
+            .expect("client connect failed");
+
+        let mut reader = PersistentReadExact::new(16);
+        let outcome = racing_buffered_read_exact(
+            &mut stream,
+            &mut reader,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(outcome, ReadOutcome::Failed);
+        assert_eq!(reader.filled(), 4);
+        assert_eq!(&reader.buffer()[..4], &[0xAA; 4]);
     }
 
     async fn drain_with_budget(stream: &mut TcpStream, budget: Duration) -> Vec<u8> {
