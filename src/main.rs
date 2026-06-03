@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -226,6 +226,119 @@ fn closed_report(processed: Vec<u64>) -> WorkerReport {
         remaining_after_shutdown: 0,
         exit_reason: WorkerExit::WorkChannelClosed,
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PriorityLoadBenchmark {
+    pub iterations: usize,
+    pub elapsed: Duration,
+    pub first_branch_wins: usize,
+    pub second_branch_wins: usize,
+}
+
+impl PriorityLoadBenchmark {
+    pub fn iterations_per_sec(&self) -> f64 {
+        let secs = self.elapsed.as_secs_f64();
+        if secs <= 0.0 {
+            return 0.0;
+        }
+        self.iterations as f64 / secs
+    }
+
+    pub fn mean_iter_nanos(&self) -> f64 {
+        if self.iterations == 0 {
+            return 0.0;
+        }
+        self.elapsed.as_nanos() as f64 / self.iterations as f64
+    }
+
+    pub fn first_branch_share(&self) -> f64 {
+        if self.iterations == 0 {
+            return 0.0;
+        }
+        self.first_branch_wins as f64 / self.iterations as f64
+    }
+}
+
+async fn loaded_priority_channels(
+) -> (tokio::sync::mpsc::Sender<()>, tokio::sync::mpsc::Receiver<()>, tokio::sync::mpsc::Sender<()>, tokio::sync::mpsc::Receiver<()>)
+{
+    let (high_tx, high_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (low_tx, low_rx) = tokio::sync::mpsc::channel::<()>(1);
+    high_tx.send(()).await.expect("preload high");
+    low_tx.send(()).await.expect("preload low");
+    (high_tx, high_rx, low_tx, low_rx)
+}
+
+fn record_outcome(
+    outcome: PriorityOutcome,
+    first_branch_wins: &mut usize,
+    second_branch_wins: &mut usize,
+) {
+    match outcome {
+        PriorityOutcome::HighPriority => *first_branch_wins += 1,
+        PriorityOutcome::LowPriority => *second_branch_wins += 1,
+    }
+}
+
+pub async fn run_biased_priority_load(iterations: usize) -> PriorityLoadBenchmark {
+    let mut first_branch_wins = 0;
+    let mut second_branch_wins = 0;
+    let start = Instant::now();
+    for _ in 0..iterations {
+        let (_h_tx, mut high_rx, _l_tx, mut low_rx) = loaded_priority_channels().await;
+        let outcome = biased_priority_pick(&mut high_rx, &mut low_rx).await;
+        record_outcome(outcome, &mut first_branch_wins, &mut second_branch_wins);
+    }
+    let elapsed = start.elapsed();
+    PriorityLoadBenchmark {
+        iterations,
+        elapsed,
+        first_branch_wins,
+        second_branch_wins,
+    }
+}
+
+pub async fn run_fair_priority_load(iterations: usize) -> PriorityLoadBenchmark {
+    let mut first_branch_wins = 0;
+    let mut second_branch_wins = 0;
+    let start = Instant::now();
+    for _ in 0..iterations {
+        let (_h_tx, mut high_rx, _l_tx, mut low_rx) = loaded_priority_channels().await;
+        let outcome = fair_priority_pick(&mut high_rx, &mut low_rx).await;
+        record_outcome(outcome, &mut first_branch_wins, &mut second_branch_wins);
+    }
+    let elapsed = start.elapsed();
+    PriorityLoadBenchmark {
+        iterations,
+        elapsed,
+        first_branch_wins,
+        second_branch_wins,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TradeoffSummary {
+    pub biased_first_branch_share_pct: u32,
+    pub fair_first_branch_share_pct: u32,
+    pub biased_starves_second_branch: bool,
+    pub fair_starves_second_branch: bool,
+}
+
+pub fn summarize_tradeoff(
+    biased: &PriorityLoadBenchmark,
+    fair: &PriorityLoadBenchmark,
+) -> TradeoffSummary {
+    TradeoffSummary {
+        biased_first_branch_share_pct: to_percent(biased.first_branch_share()),
+        fair_first_branch_share_pct: to_percent(fair.first_branch_share()),
+        biased_starves_second_branch: biased.second_branch_wins == 0,
+        fair_starves_second_branch: fair.second_branch_wins == 0,
+    }
+}
+
+fn to_percent(share: f64) -> u32 {
+    (share * 100.0).round() as u32
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -783,5 +896,114 @@ mod tests {
             "default select! must distribute wins across branches \
              (zero={zero_processed}, some={some_processed} out of {WORKER_TRIALS})",
         );
+    }
+
+    const BENCHMARK_ITERATIONS: usize = 500;
+    const BENCHMARK_BUDGET: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn biased_load_benchmark_always_picks_first_branch_within_budget() {
+        let result = run_biased_priority_load(BENCHMARK_ITERATIONS).await;
+
+        assert_eq!(result.iterations, BENCHMARK_ITERATIONS);
+        assert_eq!(
+            result.first_branch_wins, BENCHMARK_ITERATIONS,
+            "biased select! must pick the first branch on every iteration"
+        );
+        assert_eq!(result.second_branch_wins, 0);
+        assert!(
+            result.elapsed < BENCHMARK_BUDGET,
+            "biased load should complete in well under the budget \
+             (elapsed={:?}, budget={:?})",
+            result.elapsed,
+            BENCHMARK_BUDGET,
+        );
+        assert!(
+            result.iterations_per_sec() > 0.0,
+            "iterations_per_sec must be a positive rate, got {}",
+            result.iterations_per_sec(),
+        );
+        assert!(
+            result.mean_iter_nanos() > 0.0,
+            "mean_iter_nanos must be positive, got {}",
+            result.mean_iter_nanos(),
+        );
+    }
+
+    #[tokio::test]
+    async fn fair_load_benchmark_distributes_wins_across_both_branches() {
+        let result = run_fair_priority_load(BENCHMARK_ITERATIONS).await;
+
+        assert_eq!(result.iterations, BENCHMARK_ITERATIONS);
+        assert_eq!(
+            result.first_branch_wins + result.second_branch_wins,
+            BENCHMARK_ITERATIONS,
+            "every iteration must produce exactly one outcome",
+        );
+        assert!(
+            result.first_branch_wins > 0,
+            "fair select! must win the first branch at least once across \
+             {BENCHMARK_ITERATIONS} iterations (got 0)",
+        );
+        assert!(
+            result.second_branch_wins > 0,
+            "fair select! must win the second branch at least once across \
+             {BENCHMARK_ITERATIONS} iterations (got 0) — the whole point of \
+             the fair control is that low priority is reachable",
+        );
+        assert!(
+            result.elapsed < BENCHMARK_BUDGET,
+            "fair load should complete in well under the budget \
+             (elapsed={:?}, budget={:?})",
+            result.elapsed,
+            BENCHMARK_BUDGET,
+        );
+    }
+
+    #[tokio::test]
+    async fn tradeoff_summary_captures_priority_vs_distribution_contrast() {
+        let biased = run_biased_priority_load(BENCHMARK_ITERATIONS).await;
+        let fair = run_fair_priority_load(BENCHMARK_ITERATIONS).await;
+        let summary = summarize_tradeoff(&biased, &fair);
+
+        assert_eq!(
+            summary.biased_first_branch_share_pct, 100,
+            "biased select! has 100% first-branch share, summary instead reported {}%",
+            summary.biased_first_branch_share_pct,
+        );
+        assert!(
+            summary.biased_starves_second_branch,
+            "biased select! must starve the second branch when both are ready",
+        );
+        assert!(
+            !summary.fair_starves_second_branch,
+            "fair select! must NOT starve the second branch \
+             (got fair_first_branch_share_pct={})",
+            summary.fair_first_branch_share_pct,
+        );
+        assert!(
+            summary.fair_first_branch_share_pct < 100,
+            "fair select! must not behave like a biased select! \
+             (got first-branch share = {}%)",
+            summary.fair_first_branch_share_pct,
+        );
+        assert!(
+            summary.fair_first_branch_share_pct > 0,
+            "fair select! must let the first branch win at least sometimes \
+             (got first-branch share = 0%)",
+        );
+    }
+
+    #[test]
+    fn empty_benchmark_returns_zero_metrics_instead_of_dividing_by_zero() {
+        let empty = PriorityLoadBenchmark {
+            iterations: 0,
+            elapsed: Duration::from_secs(0),
+            first_branch_wins: 0,
+            second_branch_wins: 0,
+        };
+        assert_eq!(empty.iterations_per_sec(), 0.0);
+        assert_eq!(empty.mean_iter_nanos(), 0.0);
+        assert_eq!(empty.first_branch_share(), 0.0);
     }
 }
