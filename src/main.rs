@@ -63,6 +63,103 @@ pub async fn racing_read_exact(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancellationSafety {
+    Safe,
+    Unsafe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FutureKind {
+    Sleep,
+    MpscRecv,
+    OneshotRecv,
+    BroadcastRecv,
+    WatchChanged,
+    NotifyNotified,
+    MutexLock,
+    SemaphoreAcquire,
+    TcpRead,
+    TcpReadExact,
+    TcpReadToEnd,
+    TcpReadLine,
+    TcpWriteAll,
+}
+
+pub const fn classify(kind: FutureKind) -> CancellationSafety {
+    use CancellationSafety::{Safe, Unsafe};
+    use FutureKind::*;
+    match kind {
+        Sleep
+        | MpscRecv
+        | OneshotRecv
+        | BroadcastRecv
+        | WatchChanged
+        | NotifyNotified
+        | MutexLock
+        | SemaphoreAcquire
+        | TcpRead => Safe,
+        TcpReadExact | TcpReadToEnd | TcpReadLine | TcpWriteAll => Unsafe,
+    }
+}
+
+pub fn cancellation_safety_docs(kind: FutureKind) -> &'static str {
+    match kind {
+        FutureKind::Sleep => {
+            "A timer is registered once; dropping the future deregisters \
+             it without altering wall-clock or runtime state."
+        }
+        FutureKind::MpscRecv => {
+            "Cancelling before completion does not consume a queued item: \
+             the next recv on the same Receiver still sees the message."
+        }
+        FutureKind::OneshotRecv => {
+            "The Receiver holds the only consumer slot; dropping the \
+             recv future leaves the sent value waiting for the next poll."
+        }
+        FutureKind::BroadcastRecv => {
+            "Cursor advancement happens only on Ready; cancellation \
+             leaves the per-receiver index untouched."
+        }
+        FutureKind::WatchChanged => {
+            "The version cursor is only bumped on observation; dropping \
+             the changed() future does not mark the value as seen."
+        }
+        FutureKind::NotifyNotified => {
+            "Permits are claimed only when the future resolves to Ready, \
+             so dropping a pending notified() does not consume a notification."
+        }
+        FutureKind::MutexLock => {
+            "The MutexGuard is constructed only on Ready; cancelling \
+             before that releases the wait without ever holding the lock."
+        }
+        FutureKind::SemaphoreAcquire => {
+            "A SemaphorePermit is materialised on Ready; cancellation \
+             returns the slot to the semaphore without leaking permits."
+        }
+        FutureKind::TcpRead => {
+            "A single read poll either copies bytes into the caller \
+             buffer or returns Pending — no partial state is held inside the future."
+        }
+        FutureKind::TcpReadExact => {
+            "Multi-poll loop that may have already pulled bytes from the \
+             kernel into the caller buffer; dropping mid-loop strands those bytes."
+        }
+        FutureKind::TcpReadToEnd => {
+            "Accumulates into the caller Vec across many polls; dropping \
+             mid-stream leaves an incomplete buffer and discards the rest of the stream position."
+        }
+        FutureKind::TcpReadLine => {
+            "Scans for a newline across many polls; cancellation can \
+             leave the line buffer partially filled with no terminator."
+        }
+        FutureKind::TcpWriteAll => {
+            "Writes a slice across many polls; cancellation can leave \
+             half a message on the wire with no rollback signal to the peer."
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let fast = Duration::from_millis(25);
@@ -77,6 +174,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::{mpsc, Notify};
 
     #[tokio::test(start_paused = true)]
     async fn fast_branch_wins_when_its_sleep_is_shorter() {
@@ -173,5 +271,85 @@ mod tests {
         })
         .await
         .unwrap_or_default()
+    }
+
+    const SAFE_KINDS: &[FutureKind] = &[
+        FutureKind::Sleep,
+        FutureKind::MpscRecv,
+        FutureKind::OneshotRecv,
+        FutureKind::BroadcastRecv,
+        FutureKind::WatchChanged,
+        FutureKind::NotifyNotified,
+        FutureKind::MutexLock,
+        FutureKind::SemaphoreAcquire,
+        FutureKind::TcpRead,
+    ];
+
+    const UNSAFE_KINDS: &[FutureKind] = &[
+        FutureKind::TcpReadExact,
+        FutureKind::TcpReadToEnd,
+        FutureKind::TcpReadLine,
+        FutureKind::TcpWriteAll,
+    ];
+
+    #[test]
+    fn classify_marks_documented_safe_futures_as_safe() {
+        for kind in SAFE_KINDS {
+            assert_eq!(
+                classify(*kind),
+                CancellationSafety::Safe,
+                "{kind:?} should be classified Safe",
+            );
+        }
+    }
+
+    #[test]
+    fn classify_marks_documented_unsafe_futures_as_unsafe() {
+        for kind in UNSAFE_KINDS {
+            assert_eq!(
+                classify(*kind),
+                CancellationSafety::Unsafe,
+                "{kind:?} should be classified Unsafe",
+            );
+        }
+    }
+
+    #[test]
+    fn every_kind_has_a_documentation_note() {
+        for kind in SAFE_KINDS.iter().chain(UNSAFE_KINDS.iter()) {
+            let note = cancellation_safety_docs(*kind);
+            assert!(
+                !note.trim().is_empty(),
+                "{kind:?} is missing a cancellation-safety note",
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mpsc_recv_does_not_consume_message_when_select_cancels_it() {
+        let (tx, mut rx) = mpsc::channel::<u32>(8);
+
+        tokio::select! {
+            v = rx.recv() => panic!("no message was sent yet, recv resolved to {v:?}"),
+            _ = sleep(Duration::from_millis(50)) => {}
+        }
+
+        tx.send(7).await.expect("send into open channel");
+        assert_eq!(rx.recv().await, Some(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn notify_notified_does_not_burn_a_permit_when_select_cancels_it() {
+        let notify = Notify::new();
+
+        tokio::select! {
+            _ = notify.notified() => panic!("no notification was sent yet"),
+            _ = sleep(Duration::from_millis(50)) => {}
+        }
+
+        notify.notify_one();
+        tokio::time::timeout(Duration::from_millis(100), notify.notified())
+            .await
+            .expect("notified() should observe the permit issued after cancellation");
     }
 }
