@@ -155,6 +155,80 @@ pub async fn fair_priority_pick(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerExit {
+    ShutdownRequested,
+    WorkChannelClosed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerReport {
+    pub processed: Vec<u64>,
+    pub remaining_after_shutdown: usize,
+    pub exit_reason: WorkerExit,
+}
+
+pub async fn run_biased_worker(
+    work: &mut tokio::sync::mpsc::Receiver<u64>,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> WorkerReport {
+    let mut processed = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                return shutdown_report(processed, drain_pending(work));
+            }
+            maybe = work.recv() => match maybe {
+                Some(item) => processed.push(item),
+                None => return closed_report(processed),
+            },
+        }
+    }
+}
+
+pub async fn run_fair_worker(
+    work: &mut tokio::sync::mpsc::Receiver<u64>,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> WorkerReport {
+    let mut processed = Vec::new();
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                return shutdown_report(processed, drain_pending(work));
+            }
+            maybe = work.recv() => match maybe {
+                Some(item) => processed.push(item),
+                None => return closed_report(processed),
+            },
+        }
+    }
+}
+
+fn drain_pending(work: &mut tokio::sync::mpsc::Receiver<u64>) -> usize {
+    let mut count = 0;
+    while work.try_recv().is_ok() {
+        count += 1;
+    }
+    count
+}
+
+fn shutdown_report(processed: Vec<u64>, remaining: usize) -> WorkerReport {
+    WorkerReport {
+        processed,
+        remaining_after_shutdown: remaining,
+        exit_reason: WorkerExit::ShutdownRequested,
+    }
+}
+
+fn closed_report(processed: Vec<u64>) -> WorkerReport {
+    WorkerReport {
+        processed,
+        remaining_after_shutdown: 0,
+        exit_reason: WorkerExit::WorkChannelClosed,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancellationSafety {
     Safe,
     Unsafe,
@@ -265,7 +339,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::{mpsc, Notify};
+    use tokio::sync::{mpsc, watch, Notify};
 
     #[tokio::test(start_paused = true)]
     async fn fast_branch_wins_when_its_sleep_is_shorter() {
@@ -610,5 +684,104 @@ mod tests {
         assert_eq!(outcome, ReadOutcome::Completed);
         let expected: Vec<u8> = [vec![0xAA; 8], vec![0xBB; 8]].concat();
         assert_eq!(reader.buffer(), expected.as_slice());
+    }
+
+    const WORKER_TRIALS: usize = 200;
+    const PRELOADED_WORK: u64 = 10;
+
+    async fn preload_and_signal_shutdown(
+        items: u64,
+    ) -> (mpsc::Receiver<u64>, watch::Receiver<bool>) {
+        let (work_tx, work_rx) = mpsc::channel::<u64>(64);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        for i in 0..items {
+            work_tx.send(i).await.expect("preload work item");
+        }
+        shutdown_tx.send(true).expect("publish shutdown signal");
+        (work_rx, shutdown_rx)
+    }
+
+    #[tokio::test]
+    async fn biased_worker_exits_on_shutdown_without_consuming_buffered_work() {
+        let (mut work_rx, mut shutdown_rx) =
+            preload_and_signal_shutdown(PRELOADED_WORK).await;
+
+        let report = run_biased_worker(&mut work_rx, &mut shutdown_rx).await;
+
+        assert_eq!(report.exit_reason, WorkerExit::ShutdownRequested);
+        assert!(
+            report.processed.is_empty(),
+            "biased worker must observe shutdown before any item is dequeued, \
+             processed instead: {:?}",
+            report.processed,
+        );
+        assert_eq!(
+            report.remaining_after_shutdown,
+            PRELOADED_WORK as usize,
+            "all preloaded items must still be drainable after the biased exit",
+        );
+    }
+
+    #[tokio::test]
+    async fn biased_worker_is_deterministic_across_many_preempted_runs() {
+        for trial in 0..WORKER_TRIALS {
+            let (mut work_rx, mut shutdown_rx) =
+                preload_and_signal_shutdown(PRELOADED_WORK).await;
+            let report = run_biased_worker(&mut work_rx, &mut shutdown_rx).await;
+            assert_eq!(
+                report.exit_reason,
+                WorkerExit::ShutdownRequested,
+                "trial {trial} exited with the wrong reason: {:?}",
+                report.exit_reason,
+            );
+            assert!(
+                report.processed.is_empty(),
+                "trial {trial} processed items before shutdown: {:?}",
+                report.processed,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn biased_worker_drains_buffered_work_to_completion_when_no_shutdown_arrives() {
+        let (work_tx, mut work_rx) = mpsc::channel::<u64>(64);
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        for i in 0..5u64 {
+            work_tx.send(i).await.expect("send work item");
+        }
+        drop(work_tx);
+
+        let report = run_biased_worker(&mut work_rx, &mut shutdown_rx).await;
+
+        assert_eq!(report.exit_reason, WorkerExit::WorkChannelClosed);
+        assert_eq!(report.processed, vec![0, 1, 2, 3, 4]);
+        assert_eq!(report.remaining_after_shutdown, 0);
+    }
+
+    #[tokio::test]
+    async fn fair_worker_distributes_wins_so_some_runs_process_items_before_shutdown() {
+        let mut zero_processed = 0usize;
+        let mut some_processed = 0usize;
+        for _ in 0..WORKER_TRIALS {
+            let (mut work_rx, mut shutdown_rx) =
+                preload_and_signal_shutdown(PRELOADED_WORK).await;
+            let report = run_fair_worker(&mut work_rx, &mut shutdown_rx).await;
+            assert_eq!(report.exit_reason, WorkerExit::ShutdownRequested);
+            if report.processed.is_empty() {
+                zero_processed += 1;
+            } else {
+                some_processed += 1;
+            }
+            assert_eq!(
+                report.processed.len() + report.remaining_after_shutdown,
+                PRELOADED_WORK as usize,
+                "every item should be accounted for either as processed or drained",
+            );
+        }
+        assert!(
+            zero_processed > 0 && some_processed > 0,
+            "default select! must distribute wins across branches \
+             (zero={zero_processed}, some={some_processed} out of {WORKER_TRIALS})",
+        );
     }
 }
