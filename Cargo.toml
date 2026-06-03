@@ -1,0 +1,16 @@
+[package]
+name = "tokio-select-cancellation-safety-biased"
+version = "0.1.0"
+edition = "2021"
+description = "Companion crate for a deep dive on tokio::select! cancellation safety and biased polling"
+publish = false
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
+
+[[bin]]
+name = "race-demo"
+path = "src/main.rs"
