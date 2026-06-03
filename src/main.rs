@@ -118,11 +118,39 @@ pub async fn racing_buffered_read_exact(
     budget: Duration,
 ) -> ReadOutcome {
     tokio::select! {
+        biased;
         result = reader.progress(stream) => match result {
             Ok(_) => ReadOutcome::Completed,
             Err(_) => ReadOutcome::Failed,
         },
         _ = sleep(budget) => ReadOutcome::TimedOut,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PriorityOutcome {
+    HighPriority,
+    LowPriority,
+}
+
+pub async fn biased_priority_pick(
+    high: &mut tokio::sync::mpsc::Receiver<()>,
+    low: &mut tokio::sync::mpsc::Receiver<()>,
+) -> PriorityOutcome {
+    tokio::select! {
+        biased;
+        Some(_) = high.recv() => PriorityOutcome::HighPriority,
+        Some(_) = low.recv() => PriorityOutcome::LowPriority,
+    }
+}
+
+pub async fn fair_priority_pick(
+    high: &mut tokio::sync::mpsc::Receiver<()>,
+    low: &mut tokio::sync::mpsc::Receiver<()>,
+) -> PriorityOutcome {
+    tokio::select! {
+        Some(_) = high.recv() => PriorityOutcome::HighPriority,
+        Some(_) = low.recv() => PriorityOutcome::LowPriority,
     }
 }
 
@@ -515,5 +543,72 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), notify.notified())
             .await
             .expect("notified() should observe the permit issued after cancellation");
+    }
+
+    const PRIORITY_ITERATIONS: usize = 200;
+
+    async fn preload_both_channels() -> (mpsc::Receiver<()>, mpsc::Receiver<()>) {
+        let (high_tx, high_rx) = mpsc::channel::<()>(1);
+        let (low_tx, low_rx) = mpsc::channel::<()>(1);
+        high_tx.send(()).await.expect("high preload");
+        low_tx.send(()).await.expect("low preload");
+        (high_rx, low_rx)
+    }
+
+    #[tokio::test]
+    async fn biased_select_always_picks_high_priority_when_both_are_ready() {
+        for iteration in 0..PRIORITY_ITERATIONS {
+            let (mut high_rx, mut low_rx) = preload_both_channels().await;
+            let outcome = biased_priority_pick(&mut high_rx, &mut low_rx).await;
+            assert_eq!(
+                outcome,
+                PriorityOutcome::HighPriority,
+                "biased select! must pick the first listed branch every time \
+                 (iteration {iteration} picked {outcome:?})",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fair_select_eventually_picks_low_priority_when_both_are_ready() {
+        let mut high_wins = 0usize;
+        let mut low_wins = 0usize;
+        for _ in 0..PRIORITY_ITERATIONS {
+            let (mut high_rx, mut low_rx) = preload_both_channels().await;
+            match fair_priority_pick(&mut high_rx, &mut low_rx).await {
+                PriorityOutcome::HighPriority => high_wins += 1,
+                PriorityOutcome::LowPriority => low_wins += 1,
+            }
+        }
+        assert!(
+            high_wins > 0 && low_wins > 0,
+            "default select! must distribute wins across branches when both are ready \
+             (high={high_wins}, low={low_wins})",
+        );
+    }
+
+    #[tokio::test]
+    async fn biased_buffered_read_still_completes_when_only_read_is_ready() {
+        let addr = spawn_chunked_writer(
+            vec![vec![0xAA; 8], vec![0xBB; 8]],
+            Duration::from_millis(20),
+        )
+        .await
+        .expect("listener bind failed");
+
+        let mut stream = TcpStream::connect(addr)
+            .await
+            .expect("client connect failed");
+
+        let mut reader = PersistentReadExact::new(16);
+        let outcome = racing_buffered_read_exact(
+            &mut stream,
+            &mut reader,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(outcome, ReadOutcome::Completed);
+        let expected: Vec<u8> = [vec![0xAA; 8], vec![0xBB; 8]].concat();
+        assert_eq!(reader.buffer(), expected.as_slice());
     }
 }
